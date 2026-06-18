@@ -33,6 +33,14 @@ except ImportError:
     class APIConnectionError(APIError): pass
     logging.warning("🤖⚠️ openai library not installed. OpenAI/LMStudio backends will not function.")
 
+try:
+    from pydantic_ai import Agent
+    PYDANTIC_AI_AVAILABLE = True
+except ImportError:
+    PYDANTIC_AI_AVAILABLE = False
+    Agent = None
+    logging.warning("🤖⚠️ pydantic_ai library not installed. Pydantic-AI backend will not function.")
+
 # Configure logging
 # Use the root logger configured by the main application if available, else basic config
 log_level_str = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -61,6 +69,7 @@ except ImportError:
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 LMSTUDIO_BASE_URL = os.getenv("LMSTUDIO_BASE_URL", "http://127.0.0.1:1234/v1")
+PYDANTIC_AI_MODEL = os.getenv("PYDANTIC_AI_MODEL", "openai:gpt-5.2")
 
 # --- Backend Client Creation/Check Functions ---
 def _create_openai_client(api_key: Optional[str], base_url: Optional[str] = None) -> OpenAI:
@@ -181,6 +190,35 @@ def _run_ollama_ps():
         logger.error(f"🤖💥 An unexpected error occurred while running 'ollama ps': {e}")
         return False
 
+def _create_pydantic_agent(model: str, system_prompt: Optional[str]) -> Agent:
+    """
+    Creates a Pydantic AI Agent with specified model and system prompt.
+
+    Args:
+        model: Model identifier in format "provider:model-name" (e.g., "openai:gpt-5.2")
+        system_prompt: Optional system prompt/instructions for the agent
+
+    Returns:
+        An initialized Pydantic AI Agent instance.
+
+    Raises:
+        ImportError: If the 'pydantic_ai' library is not installed.
+        Exception: If agent initialization fails for other reasons.
+    """
+    if not PYDANTIC_AI_AVAILABLE:
+        raise ImportError("pydantic_ai library is required for this backend but not installed.")
+    try:
+        agent_kwargs = {"model": model}
+        if system_prompt:
+            agent_kwargs["system_prompt"] = system_prompt
+
+        agent = Agent(**agent_kwargs)
+        logger.info(f"🤖🔌 Created Pydantic AI agent with model: {model}")
+        return agent
+    except Exception as e:
+        logger.error(f"🤖💥 Failed to initialize Pydantic AI agent: {e}")
+        raise
+
 # --- LLM Class ---
 class LLM:
     """
@@ -190,7 +228,7 @@ class LLM:
     Handles client initialization, streaming generation, request cancellation,
     system prompts, and basic connection management including an optional `ollama ps` check.
     """
-    SUPPORTED_BACKENDS = ["ollama", "openai", "lmstudio"]
+    SUPPORTED_BACKENDS = ["ollama", "openai", "lmstudio", "pydantic-ai"]
 
     def __init__(
         self,
@@ -225,6 +263,8 @@ class LLM:
              raise ImportError("requests library is required for the 'ollama' backend but not installed.")
         if self.backend in ["openai", "lmstudio"] and not OPENAI_AVAILABLE:
              raise ImportError("openai library is required for the 'openai'/'lmstudio' backends but not installed.")
+        if self.backend == "pydantic-ai" and not PYDANTIC_AI_AVAILABLE:
+             raise ImportError("pydantic_ai library is required for the 'pydantic-ai' backend but not installed.")
 
         self.model = model
         self.system_prompt = system_prompt
@@ -234,6 +274,7 @@ class LLM:
 
         self.client: Optional[OpenAI] = None
         self.ollama_session: Optional[Session] = None
+        self.pydantic_agent: Optional[Agent] = None
         self._client_initialized: bool = False
         self._client_init_lock = Lock()
         self._active_requests: Dict[str, Dict[str, Any]] = {}
@@ -279,12 +320,14 @@ class LLM:
         if self._client_initialized:
             if self.backend in ["openai", "lmstudio"]: return self.client is not None
             if self.backend == "ollama": return self.ollama_session is not None and self._ollama_connection_ok # Check flag
+            if self.backend == "pydantic-ai": return self.pydantic_agent is not None
             return False
 
         with self._client_init_lock:
             if self._client_initialized: # Double check
                 if self.backend in ["openai", "lmstudio"]: return self.client is not None
                 if self.backend == "ollama": return self.ollama_session is not None and self._ollama_connection_ok
+                if self.backend == "pydantic-ai": return self.pydantic_agent is not None
                 return False
 
             logger.debug(f"🤖🔄 Lazy initializing/checking connection for backend: {self.backend}")
@@ -328,6 +371,14 @@ class LLM:
                     else:
                         logger.error("🤖💥 Ollama session object is None or URL not set during lazy init.")
                         init_ok = False
+                elif self.backend == "pydantic-ai":
+                    # Use model from config or passed base_url
+                    model_name = self._base_url if self._base_url else PYDANTIC_AI_MODEL
+                    self.pydantic_agent = _create_pydantic_agent(
+                        model=model_name,
+                        system_prompt=self.system_prompt
+                    )
+                    init_ok = self.pydantic_agent is not None
 
                 if init_ok:
                     logger.info(f"🤖✅ Client/Connection initialized successfully for backend: {self.backend}.")
@@ -712,6 +763,17 @@ class LLM:
                 self._register_request(req_id, "ollama", stream_object_to_register)
                 yield from self._yield_ollama_chunks(response, req_id)
 
+            elif self.backend == "pydantic-ai":
+                if self.pydantic_agent is None:
+                    raise RuntimeError("Pydantic AI agent not initialized (should have been caught by lazy_init).")
+
+                logger.info(f"🤖💬 [{req_id}] Starting Pydantic-AI stream with agent")
+                # Pydantic AI doesn't use the same message format
+                # Store the agent as the stream object for cancellation tracking
+                stream_object_to_register = self.pydantic_agent
+                self._register_request(req_id, "pydantic-ai", stream_object_to_register)
+                yield from self._yield_pydantic_chunks(self.pydantic_agent, messages, req_id)
+
             else:
                 # This case should technically be caught by __init__
                 raise ValueError(f"Backend '{self.backend}' generation logic not implemented.")
@@ -959,6 +1021,94 @@ class LLM:
                      response.close()
                  except Exception as close_err:
                      logger.warning(f"🤖⚠️ [{request_id}] Error closing Ollama response in finally: {close_err}", exc_info=False)
+
+    def _yield_pydantic_chunks(self, agent: Agent, messages: list, request_id: str) -> Generator[str, None, None]:
+        """
+        Streams tokens from Pydantic AI agent using async-to-sync adapter.
+
+        Args:
+            agent: The Pydantic AI Agent instance
+            messages: Message history (converted to last user prompt)
+            request_id: Unique request identifier
+
+        Yields:
+            str: Content chunks from the agent's streaming response
+
+        Raises:
+            ConnectionError: If a connection error occurs during streaming.
+            Exception: For other unexpected errors during streaming.
+        """
+        import asyncio
+
+        async def async_stream():
+            """Inner async generator for Pydantic AI streaming."""
+            # Extract last user message as prompt
+            user_prompt = ""
+            for msg in reversed(messages):
+                if msg.get("role") == "user":
+                    user_prompt = msg.get("content", "")
+                    break
+
+            if not user_prompt:
+                logger.warning(f"🤖⚠️ [{request_id}] No user message found in history")
+                return
+
+            token_count = 0
+            try:
+                # Use run_stream for async streaming
+                async with agent.run_stream(user_prompt) as result:
+                    # Stream text deltas (token by token)
+                    async for text_chunk in result.stream_text(delta=True):
+                        # Check cancellation
+                        with self._requests_lock:
+                            if request_id not in self._active_requests:
+                                logger.info(f"🤖🗑️ Pydantic-AI stream {request_id} cancelled")
+                                break
+
+                        if text_chunk:
+                            token_count += 1
+                            yield text_chunk
+
+                logger.debug(f"🤖✅ [{request_id}] Streamed {token_count} Pydantic-AI tokens")
+
+            except Exception as e:
+                logger.error(f"🤖💥 Pydantic-AI streaming error ({request_id}): {e}")
+                raise
+
+        # Convert async generator to sync generator
+        gen = async_stream()
+        loop = None
+
+        try:
+            # Get or create event loop
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_closed():
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+            except RuntimeError:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+
+            # Stream tokens synchronously
+            while True:
+                try:
+                    # Get next chunk from async generator
+                    chunk = loop.run_until_complete(gen.__anext__())
+                    yield chunk
+                except StopAsyncIteration:
+                    break
+                except Exception as e:
+                    logger.error(f"🤖💥 Error in Pydantic-AI sync bridge ({request_id}): {e}")
+                    raise
+
+        finally:
+            # Cleanup async generator
+            try:
+                if loop and gen:
+                    loop.run_until_complete(gen.aclose())
+            except Exception as e:
+                logger.warning(f"🤖⚠️ [{request_id}] Error closing Pydantic-AI async generator: {e}", exc_info=False)
 
     def measure_inference_time(
         self,
